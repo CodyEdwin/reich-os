@@ -1,0 +1,177 @@
+#!/bin/bash
+# ReichArch configuration snapshots — cheap rollback for upgrades.
+#   reich-snapshot create [label]   save /etc + package lists
+#   reich-snapshot auto             create only if the last auto is >20h old
+#   reich-snapshot list             show snapshots
+#   reich-snapshot restore NAME     restore /etc from a snapshot
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+DEST=${REICH_SNAPSHOT_DIR:-/var/backups/reich}
+KEEP_AUTO=7
+KEEP_MANUAL=5
+
+usage() {
+    cat <<'EOF'
+usage: reich-snapshot create [label]
+       reich-snapshot auto
+       reich-snapshot home [label]
+       reich-snapshot restore-home <file>
+       reich-snapshot list
+       reich-snapshot restore <snapshot>
+EOF
+}
+
+# Serialise concurrent session starts so two auto snapshots never race.
+# Only root takes the lock (create/auto need root anyway; `list` must work
+# unprivileged). Never make this fatal for a read-only command.
+take_lock() {
+    [ "$(id -u)" -eq 0 ] || return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 9>/run/reich-snapshot.lock 2>/dev/null || return 0
+    flock -w 60 9 2>/dev/null || exit 1
+}
+
+prune() {
+    # automatic snapshots: keep the newest N
+    ls -1d "$DEST"/*-auto/ 2>/dev/null | sort | head -n "-$KEEP_AUTO" | while read -r old; do
+        case "$old" in "$DEST"/*) rm -rf "$old" ;; esac
+    done
+    # manual / pre-upgrade snapshots: keep the newest N
+    ls -1d "$DEST"/*/ 2>/dev/null \
+        | grep -v '/[^/]*-auto/$' \
+        | sort | head -n "-$KEEP_MANUAL" | while read -r old; do
+        case "$old" in "$DEST"/*) rm -rf "$old" ;; esac
+    done
+}
+
+create() {
+    label=${1:-manual}
+    ts=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo "$(date +%s)")
+    dir="$DEST/$ts-$label"
+    mkdir -p "$dir" || { echo "cannot create $dir" >&2; exit 1; }
+    tar -czf "$dir/etc.tar.gz" -C / etc 2>/dev/null \
+        || { echo "snapshot failed" >&2; rm -rf "$dir"; exit 1; }
+    pacman -Qqe > "$dir/packages-explicit.txt" 2>/dev/null || true
+    pacman -Q > "$dir/packages-all.txt" 2>/dev/null || true
+    cp /etc/os-release "$dir/os-release" 2>/dev/null || true
+    {
+        echo "created: $(date -Is 2>/dev/null || date)"
+        echo "label: $label"
+        echo "disk: $(df -h / | awk 'NR==2 {print $3" used, "$4" free"}')"
+    } > "$dir/META"
+    echo "snapshot: $dir"
+    prune
+}
+
+auto() {
+    mkdir -p "$DEST"
+    recent=$(find "$DEST" -maxdepth 1 -type d -name '*-auto' -newermt '-20 hours' 2>/dev/null | head -1)
+    if [ -n "$recent" ]; then
+        return 0
+    fi
+    create auto >/dev/null
+    echo "auto snapshot: $(ls -1d "$DEST"/*-auto/ | sort | tail -1)"
+}
+
+list() {
+    [ -d "$DEST" ] || { echo "no snapshots"; return 0; }
+    for d in "$DEST"/*/; do
+        [ -d "$d" ] || continue
+        printf '%s  %s  %s\n' "$(basename "$d")" \
+            "$(du -sh "$d" 2>/dev/null | cut -f1)" \
+            "$(grep -m1 '^label:' "$d/META" 2>/dev/null | cut -d' ' -f2-)"
+    done
+    for f in "$DEST"/home-*.tar.gz; do
+        [ -f "$f" ] || continue
+        printf '%s  %s  home\n' "$(basename "$f")" "$(du -h "$f" 2>/dev/null | cut -f1)"
+    done
+}
+
+home() {
+    label=${1:-home}
+    ts=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo "$(date +%s)")
+    file="$DEST/home-$ts.tar.gz"
+    tar -czf "$file" -C /home \
+        --exclude='reich/host-projects' \
+        --exclude='reich/.cache/*' \
+        --exclude='reich/projects/node_modules' \
+        reich 2>/dev/null \
+        || { echo "home backup failed" >&2; rm -f "$file"; exit 1; }
+    echo "backup: $file ($(du -h "$file" | cut -f1))"
+    # Keep the newest 3 home backups.
+    ls -1t "$DEST"/home-*.tar.gz 2>/dev/null | tail -n +4 | while read -r old; do
+        case "$old" in "$DEST"/home-*.tar.gz) rm -f "$old" ;; esac
+    done
+}
+
+restore_home() {
+    name=${1:-}
+    [ -n "$name" ] || { usage; exit 1; }
+    file=""
+    for cand in "$DEST/$name" "$DEST/$name.tar.gz"; do
+        [ -f "$cand" ] && { file="$cand"; break; }
+    done
+    if [ -z "$file" ]; then
+        file=$(ls -1t "$DEST"/*"$name"*.tar.gz 2>/dev/null | head -1)
+    fi
+    [ -n "$file" ] && [ -f "$file" ] \
+        || { echo "home backup not found: $name" >&2; exit 1; }
+    echo "This overwrites /home/reich from $file."
+    printf 'Type yes to continue: '
+    read -r answer || answer=
+    [ "$answer" = "yes" ] || { echo "aborted"; exit 1; }
+    tar -xzf "$file" -C /home || { echo "restore failed" >&2; exit 1; }
+    echo "restored /home/reich from $file"
+}
+
+restore() {
+    name=${1:-}
+    [ -n "$name" ] || { usage; exit 1; }
+    dir="$DEST/$name"
+    [ -d "$dir" ] || dir=$(ls -1d "$DEST"/*"$name"*/ 2>/dev/null | tail -1)
+    [ -n "${dir:-}" ] && [ -f "$dir/etc.tar.gz" ] \
+        || { echo "snapshot not found: $name" >&2; exit 1; }
+    echo "This overwrites /etc from $dir."
+    printf 'Type yes to continue: '
+    read -r answer || answer=
+    [ "$answer" = "yes" ] || { echo "aborted"; exit 1; }
+    tar -xzf "$dir/etc.tar.gz" -C / || { echo "restore failed" >&2; exit 1; }
+    echo "restored /etc from $dir"
+}
+
+case "${1:-list}" in
+    create|snapshot)
+        shift
+        take_lock
+        create "$@"
+        ;;
+    auto)
+        take_lock
+        auto
+        ;;
+    home|backup)
+        shift
+        take_lock
+        home "$@"
+        ;;
+    restore-home)
+        shift
+        take_lock
+        restore_home "$@"
+        ;;
+    list|ls)
+        list
+        ;;
+    restore)
+        shift
+        restore "$@"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac

@@ -1,0 +1,212 @@
+#!/bin/bash
+# ReichArch service supervisor (no systemd in a chroot).
+#   reich-services start|stop|restart|status
+#   reich-services logs [lines]
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+LOG=/var/log/reich-services.log
+CONF=/etc/ssh/sshd_config.reich
+SSHD_PID=/run/sshd.pid
+CROND_PID=/run/crond.pid
+WATCH_PID=/run/reich-watch.pid
+
+mkdir -p /run /var/log /etc/ssh /var/empty
+
+# Keep logs bounded; /var lives inside the rootfs on /data.
+rotate_logs() {
+    for f in "$LOG" /var/log/reich-firstboot.log; do
+        [ -f "$f" ] || continue
+        size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        [ "$size" -gt 1048576 ] && mv -f "$f" "$f.1"
+    done
+}
+
+alive() {
+    # $1 pidfile, $2 process name fragment
+    pid=$(cat "$1" 2>/dev/null) || return 1
+    [ -n "$pid" ] || return 1
+    [ -d "/proc/$pid" ] || return 1
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "$2"
+}
+
+write_conf() {
+    cat > "$CONF" <<EOF
+Port 2222
+ListenAddress 127.0.0.1
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+PidFile $SSHD_PID
+PermitRootLogin no
+PasswordAuthentication yes
+PubkeyAuthentication yes
+UsePAM yes
+Subsystem sftp /usr/lib/ssh/sftp-server
+EOF
+}
+
+start_sshd() {
+    if [ ! -x /usr/bin/sshd ]; then
+        echo "sshd: openssh not installed"
+        return 1
+    fi
+    if alive "$SSHD_PID" sshd; then
+        echo "sshd: already running on 127.0.0.1:2222"
+        return 0
+    fi
+    rm -f "$SSHD_PID"
+    # OpenSSH needs the privilege-separation user; the package's sysusers
+    # step is skipped without systemd.
+    if ! id sshd >/dev/null 2>&1; then
+        useradd -r -d /var/empty -s /usr/bin/nologin sshd 2>/dev/null || true
+    fi
+    write_conf
+    ssh-keygen -A >/dev/null 2>&1 || true
+    /usr/bin/sshd -f "$CONF" -E "$LOG" && echo "sshd: started on 127.0.0.1:2222" \
+        || { echo "sshd: failed (see $LOG)"; return 1; }
+}
+
+stop_sshd() {
+    if alive "$SSHD_PID" sshd; then
+        kill "$(cat "$SSHD_PID")" 2>/dev/null || true
+    fi
+    rm -f "$SSHD_PID"
+    echo "sshd: stopped"
+}
+
+start_crond() {
+    if [ ! -x /usr/bin/crond ]; then
+        echo "crond: cronie not installed"
+        return 0
+    fi
+    if alive "$CROND_PID" crond; then
+        echo "crond: already running"
+        return 0
+    fi
+    rm -f "$CROND_PID"
+    # cronie daemonises itself and writes /run/crond.pid. -s logs to syslog
+    # (no syslog daemon here, but it avoids mail attempts).
+    /usr/bin/crond -s && echo "crond: started (daily snapshots in /etc/cron.d)" \
+        || { echo "crond: failed"; return 1; }
+}
+
+stop_crond() {
+    if alive "$CROND_PID" crond; then
+        kill "$(cat "$CROND_PID")" 2>/dev/null || true
+    fi
+    rm -f "$CROND_PID"
+    echo "crond: stopped"
+}
+
+status_sshd() {
+    if alive "$SSHD_PID" sshd; then
+        pid=$(cat "$SSHD_PID")
+        up=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')
+        echo "sshd: running on 127.0.0.1:2222 (pid $pid${up:+, up $up})"
+    else
+        echo "sshd: stopped"
+    fi
+}
+
+status_crond() {
+    if [ ! -x /usr/bin/crond ]; then
+        echo "crond: not installed"
+    elif alive "$CROND_PID" crond; then
+        pid=$(cat "$CROND_PID")
+        up=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')
+        echo "crond: running (pid $pid${up:+, up $up})"
+    else
+        echo "crond: stopped"
+    fi
+}
+
+# --- watchdog -----------------------------------------------------------
+# No init means nothing restarts a daemon that dies mid-session. A tiny
+# detached loop checks every 30s and re-runs the idempotent starters.
+
+watch_running() {
+    alive "$WATCH_PID" reich-services
+}
+
+status_watch() {
+    if watch_running; then
+        echo "watchdog: running (pid $(cat "$WATCH_PID"), checks every 30s)"
+    else
+        echo "watchdog: stopped"
+    fi
+}
+
+watch_loop() {
+    echo $$ > "$WATCH_PID" 2>/dev/null
+    trap 'rm -f "$WATCH_PID"' EXIT INT TERM
+    while :; do
+        alive "$SSHD_PID" sshd || start_sshd >>"$LOG" 2>&1 || true
+        alive "$CROND_PID" crond || start_crond >>"$LOG" 2>&1 || true
+        sleep 30
+    done
+}
+
+start_watch() {
+    if watch_running; then
+        echo "watchdog: already running"
+        return 0
+    fi
+    rm -f "$WATCH_PID"
+    setsid /usr/local/bin/reich-services watch-loop </dev/null >>"$LOG" 2>&1 &
+    sleep 1
+    if watch_running; then
+        echo "watchdog: started"
+    else
+        echo "watchdog: failed (see $LOG)"
+    fi
+}
+
+stop_watch() {
+    if watch_running; then
+        kill "$(cat "$WATCH_PID")" 2>/dev/null || true
+    fi
+    rm -f "$WATCH_PID"
+    echo "watchdog: stopped"
+}
+
+case "${1:-status}" in
+    start)
+        rotate_logs
+        start_sshd
+        start_crond
+        start_watch
+        ;;
+    stop)
+        stop_watch
+        stop_sshd
+        stop_crond
+        ;;
+    restart)
+        rotate_logs
+        stop_watch
+        stop_sshd
+        stop_crond
+        start_sshd
+        start_crond
+        start_watch
+        ;;
+    watch-loop)
+        watch_loop
+        ;;
+    status)
+        status_sshd
+        status_crond
+        status_watch
+        ;;
+    logs)
+        lines=${2:-20}
+        echo "== reich-services.log =="
+        tail -n "$lines" "$LOG" 2>/dev/null || echo "(no log)"
+        echo "== reich-firstboot.log =="
+        tail -n "$lines" /var/log/reich-firstboot.log 2>/dev/null || echo "(no log)"
+        ;;
+    *)
+        echo "usage: reich-services start|stop|restart|status|logs" >&2
+        exit 1
+        ;;
+esac

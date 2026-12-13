@@ -1,0 +1,375 @@
+#!/bin/sh
+# ReichArch helper — runs inside the Arch chroot.
+set -e
+
+run_pacman() {
+    if [ "$(id -u)" -eq 0 ]; then
+        pacman "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo pacman "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        doas pacman "$@"
+    else
+        echo "reich: need root, sudo or doas to run pacman" >&2
+        exit 1
+    fi
+}
+
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        doas "$@"
+    else
+        echo "reich: need root, sudo or doas for this command" >&2
+        exit 1
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+ReichArch helper
+
+  reich info              show system information
+  reich status            one-screen system overview (services, disk, updates, backups)
+  reich doctor            check system health (branding, /dev, DNS, pacman, services)
+  reich upgrade           snapshot, full upgrade, re-apply branding, restart services
+  reich update            alias for upgrade
+  reich install PKG...    install one or more packages
+  reich search TERM       search the repositories
+  reich clean             clean the package cache
+  reich snapshot [LABEL]  save /etc + package lists (rollback point; "auto" = daily check)
+  reich snapshots         list saved snapshots
+  reich restore NAME      restore /etc from a snapshot
+  reich backup [LABEL]    back up /home/reich (skips caches + host-projects)
+  reich restore-home FILE restore /home/reich from a backup
+  reich aur [...]         AUR search/info/get/install (paru-like, local DB)
+  reich sh                start reichsh (the rsh shell)
+  reich setup             run first-boot branding + package provisioning
+  reich services [...]    start/stop/status services (sshd on 127.0.0.1:2222)
+  reich logs [LINES]      show service logs
+  reich ssh               how to connect to the built-in sshd
+  reich ssh-passwd        set a password for user reich (for ssh)
+  reich projects          list the workspace and host projects
+  reich code [ARGS...]    launch opencode
+  reich login             log opencode in to a provider
+  reich root              open a root shell (doas)
+  reich help              this message
+EOF
+}
+
+doctor() {
+    fail=0
+    ok() { printf '  [ok]  %s\n' "$1"; }
+    warn() { printf '  [--]  %s\n' "$1"; }
+    bad() { printf '  [!!]  %s\n' "$1"; fail=$((fail + 1)); }
+
+    echo "ReichArch doctor"
+
+    if grep -q '^ID=reicharch' /etc/os-release 2>/dev/null; then
+        ok "branding: $(. /etc/os-release && echo "$PRETTY_NAME")"
+    else
+        bad "branding: /etc/os-release is not ReichArch"
+    fi
+
+    seat=reich
+    if id "$seat" >/dev/null 2>&1; then
+        ok "user: $seat (uid $(id -u "$seat"))"
+    else
+        bad "user: $seat is missing"
+    fi
+
+    if [ -c /dev/null ] && [ -w /dev/null ]; then
+        ok "devices: /dev/null usable"
+    else
+        bad "devices: /dev/null missing or not writable"
+    fi
+
+    if [ -d /dev/pts ] && [ -c /dev/pts/ptmx ]; then
+        ok "devices: /dev/pts mounted"
+    else
+        bad "devices: /dev/pts missing (pty will fail)"
+    fi
+
+    if [ -s /etc/resolv.conf ]; then
+        ok "dns: $(grep -m1 '^nameserver' /etc/resolv.conf | awk '{print $2}')"
+    else
+        warn "dns: /etc/resolv.conf is empty"
+    fi
+
+    if [ -e /var/lib/pacman/db.lck ]; then
+        bad "pacman: stale lock /var/lib/pacman/db.lck"
+    elif pacman -Q pacman >/dev/null 2>&1; then
+        ok "pacman: working ($(pacman -Q pacman | awk '{print $2}'))"
+    else
+        bad "pacman: database not readable"
+    fi
+
+    if [ -f /etc/pacman.d/gnupg/trustdb.gpg ]; then
+        ok "pacman: keyring present"
+    else
+        bad "pacman: keyring missing"
+    fi
+
+    avail=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')
+    if [ -n "$avail" ] && [ "$avail" -ge 524288 ]; then
+        ok "disk: $(df -h / | awk 'NR==2 {print $4}') free"
+    else
+        bad "disk: low free space (${avail:-?} KB)"
+    fi
+
+    if [ -x /usr/local/bin/opencode ]; then
+        ok "opencode: installed"
+    else
+        warn "opencode: not at /usr/local/bin/opencode"
+    fi
+
+    if /usr/local/bin/reich-services status 2>/dev/null | grep -q '^sshd: running'; then
+        ok "services: sshd running on 127.0.0.1:2222"
+    else
+        warn "services: sshd not running (reich services start)"
+    fi
+
+    if /usr/local/bin/reich-services status 2>/dev/null | grep -q '^crond: running'; then
+        ok "services: crond running (daily snapshots)"
+    elif [ -x /usr/bin/crond ]; then
+        warn "services: crond stopped (reich services start)"
+    else
+        warn "services: cronie not installed"
+    fi
+
+    last_auto=$(find /var/backups/reich -maxdepth 1 -type d -name '*-auto' 2>/dev/null | sort | tail -1)
+    if [ -n "$last_auto" ]; then
+        ok "snapshots: last auto $(date -d "@$(stat -c %Y "$last_auto")" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$last_auto")"
+    else
+        warn "snapshots: no automatic snapshot yet"
+    fi
+
+    last_home=$(ls -1t /var/backups/reich/home-*.tar.gz 2>/dev/null | head -1)
+    if [ -n "$last_home" ]; then
+        ok "home backup: $(basename "$last_home") ($(du -h "$last_home" | cut -f1))"
+    else
+        warn "home backup: none yet (reich backup)"
+    fi
+
+    if /usr/local/bin/reich-services status 2>/dev/null | grep -q '^watchdog: running'; then
+        ok "services: watchdog active (restarts sshd/crond)"
+    else
+        warn "services: watchdog stopped (reich services start)"
+    fi
+
+    pacnew=$(find /etc -name '*.pacnew' 2>/dev/null | wc -l)
+    if [ "$pacnew" -gt 0 ]; then
+        warn "config: $pacnew .pacnew file(s) need review (find /etc -name '*.pacnew')"
+    else
+        ok "config: no .pacnew files"
+    fi
+
+    if [ -e /etc/localtime ]; then
+        ok "timezone: $(date +%Z)"
+    else
+        warn "timezone: /etc/localtime missing (defaults to UTC)"
+    fi
+
+    if locale -a 2>/dev/null | grep -qi '^en_US.utf8$'; then
+        ok "locale: en_US.UTF-8 available"
+    else
+        warn "locale: en_US.UTF-8 not generated (locale-gen)"
+    fi
+
+    if grep -q '^ILoveCandy' /etc/pacman.conf 2>/dev/null; then
+        ok "pacman: Color + ILoveCandy enabled"
+    else
+        warn "pacman: ILoveCandy not enabled"
+    fi
+
+    aur_db="$HOME/.local/share/reich-aur/aur.db"
+    if [ -f "$aur_db" ]; then
+        age_days=$(( ( $(date +%s) - $(stat -c %Y "$aur_db") ) / 86400 ))
+        if [ "$age_days" -gt 14 ]; then
+            warn "aur: database ${age_days}d old (reich aur update)"
+        else
+            ok "aur: database ${age_days}d old ($(du -h "$aur_db" | cut -f1))"
+        fi
+    else
+        warn "aur: no local database (reich aur update)"
+    fi
+
+    echo
+    if [ "$fail" -eq 0 ]; then
+        echo "doctor: no problems found"
+    else
+        echo "doctor: $fail problem(s) found"
+        return 1
+    fi
+}
+
+case "${1:-help}" in
+    status)
+        echo "ReichArch $(cat /etc/reicharch-version 2>/dev/null || echo dev)"
+        echo "  disk    : $(df -h / | awk 'NR==2 {print $4" free of "$2}')"
+        upd=$(pacman -Qu 2>/dev/null | wc -l)
+        echo "  updates : ${upd} pending"
+        aur_db="$HOME/.local/share/reich-aur/aur.db"
+        if [ -f "$aur_db" ]; then
+            echo "  aur db  : $(( ( $(date +%s) - $(stat -c %Y "$aur_db") ) / 86400 ))d old"
+        else
+            echo "  aur db  : missing (reich aur update)"
+        fi
+        echo "  services:"
+        /usr/local/bin/reich-services status 2>/dev/null | sed 's/^/    /'
+        last_auto=$(find /var/backups/reich -maxdepth 1 -type d -name '*-auto' 2>/dev/null | sort | tail -1)
+        [ -n "$last_auto" ] && echo "  snapshot: $(basename "$last_auto")"
+        last_home=$(ls -1t /var/backups/reich/home-*.tar.gz 2>/dev/null | head -1)
+        [ -n "$last_home" ] && echo "  home    : $(basename "$last_home")"
+        ;;
+    info)
+        echo "ReichArch $(cat /etc/reicharch-version 2>/dev/null || echo dev)"
+        echo "  user   : $(id -un) ($(id -u))"
+        echo "  kernel : $(uname -r)"
+        echo "  arch   : $(uname -m)"
+        echo "  distro : $(. /etc/os-release && echo "$PRETTY_NAME")"
+        echo "  space  : $(df -h / | awk 'NR==2 {print $4" free of "$2}')"
+        upd=$(pacman -Qu 2>/dev/null | wc -l)
+        if [ "$upd" -gt 0 ]; then
+            echo "  updates: $upd pending (reich upgrade)"
+        else
+            echo "  updates: system is current"
+        fi
+        ;;
+    doctor)
+        doctor
+        ;;
+    upgrade|update)
+        echo "== snapshot before upgrade =="
+        as_root /usr/local/bin/reich-snapshot create pre-upgrade || true
+        echo "== pacman -Syu =="
+        if ! run_pacman -Syu; then
+            echo "reich: upgrade did not complete" >&2
+            exit 1
+        fi
+        echo "== re-applying branding =="
+        as_root /usr/local/bin/reich-firstboot --branding || true
+        echo "== restarting services =="
+        as_root /usr/local/bin/reich-services restart || true
+        pacnew=$(find /etc -name '*.pacnew' 2>/dev/null)
+        if [ -n "$pacnew" ]; then
+            echo "== .pacnew files to review =="
+            echo "$pacnew"
+        fi
+        echo "reich: upgrade complete (snapshot kept under /var/backups/reich)"
+        ;;
+    install)
+        shift
+        [ $# -gt 0 ] || { usage; exit 1; }
+        run_pacman -S --needed "$@"
+        ;;
+    search)
+        shift
+        [ $# -gt 0 ] || { usage; exit 1; }
+        run_pacman -Ss "$@"
+        ;;
+    clean)
+        run_pacman -Sc
+        ;;
+    snapshot|snapshots|restore)
+        cmd=$1
+        shift || true
+        case "$cmd" in
+            snapshot)
+                if [ "${1:-}" = "auto" ]; then
+                    as_root /usr/local/bin/reich-snapshot auto
+                else
+                    as_root /usr/local/bin/reich-snapshot create "$@"
+                fi
+                ;;
+            snapshots) /usr/local/bin/reich-snapshot list ;;
+            restore) as_root /usr/local/bin/reich-snapshot restore "$@" ;;
+        esac
+        ;;
+    backup)
+        shift
+        as_root /usr/local/bin/reich-snapshot home "$@"
+        ;;
+    restore-home)
+        shift
+        as_root /usr/local/bin/reich-snapshot restore-home "$@"
+        ;;
+    aur)
+        shift
+        exec /usr/local/bin/reich-aur "$@"
+        ;;
+    sh|shell)
+        if [ -x /usr/local/bin/reichsh ]; then
+            exec /usr/local/bin/reichsh
+        fi
+        echo "reich: reichsh is not installed" >&2
+        exit 1
+        ;;
+    setup)
+        as_root /usr/local/bin/reich-firstboot
+        ;;
+    services)
+        shift
+        action=${1:-status}
+        case "$action" in
+            status) exec /usr/local/bin/reich-services status ;;
+            logs) exec /usr/local/bin/reich-services logs "${2:-20}" ;;
+            *) as_root /usr/local/bin/reich-services "$@" ;;
+        esac
+        ;;
+    logs)
+        shift
+        as_root /usr/local/bin/reich-services logs "${1:-20}"
+        ;;
+    ssh)
+        echo "sshd listens on 127.0.0.1:2222 (phone only)."
+        echo "  on-device:  ssh -p 2222 reich@127.0.0.1"
+        echo "  keys:       add your client public key to ~/.ssh/authorized_keys"
+        echo "  password:   reich ssh-passwd"
+        echo "  status:     reich services status"
+        ;;
+    ssh-passwd)
+        as_root passwd reich
+        ;;
+    code)
+        shift
+        if [ -x /usr/local/bin/opencode ]; then
+            exec /usr/local/bin/opencode "$@"
+        fi
+        echo "reich: opencode is not installed at /usr/local/bin/opencode" >&2
+        exit 1
+        ;;
+    login)
+        if [ -x /usr/local/bin/opencode ]; then
+            exec /usr/local/bin/opencode auth login
+        fi
+        echo "reich: opencode is not installed at /usr/local/bin/opencode" >&2
+        exit 1
+        ;;
+    root)
+        if [ "$(id -u)" -eq 0 ]; then
+            exec /bin/bash -l
+        else
+            exec sudo -i
+        fi
+        ;;
+    projects)
+        echo "Writable workspace: ~/projects"
+        ls -la "$HOME/projects" 2>/dev/null
+        if [ -d "$HOME/host-projects" ]; then
+            echo
+            echo "Host projects (read-only bind): ~/host-projects"
+            ls "$HOME/host-projects" 2>/dev/null
+        fi
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        usage
+        exit 1
+        ;;
+esac
