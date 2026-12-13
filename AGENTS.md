@@ -54,3 +54,7 @@ tests/syntax.sh         shell syntax gate
 
 Bump nothing in scripts; tag `vX.Y.Z` after CHANGELOG. Sync the vendored copies
 in `ReichArch/app/src/main/assets/bootstrap/` and `ReichArch/scripts/`.
+
+## Language policy
+
+- **JVM/Android code: Java only. Never Kotlin.**
